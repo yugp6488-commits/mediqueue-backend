@@ -16,7 +16,25 @@ import { hasBrevoCredentials } from "./services/auth.js";
 
 // ── Config ──────────────────────────────────────────────────
 const PORT = process.env.PORT || 5001;
-const MONGODB_URI = process.env.MONGODB_URI;
+
+function normalizeMongoUri(raw) {
+  if (typeof raw !== "string") return "";
+  let v = raw.replace(/^\uFEFF/, "").replace(/\u00a0/g, "").replace(/[\r\n]/g, "").trim();
+  const pairs = [
+    ['"', '"'],
+    ["'", "'"],
+  ];
+  for (const [a, b] of pairs) {
+    if (v.startsWith(a) && v.endsWith(b) && v.length >= 2) {
+      v = v.slice(1, -1).trim();
+      break;
+    }
+  }
+  return v;
+}
+
+const MONGODB_URI = normalizeMongoUri(process.env.MONGODB_URI);
+let lastDbError = null;
 
 if (!MONGODB_URI) {
   console.error("❌  MONGODB_URI is not defined in the environment");
@@ -67,23 +85,22 @@ app.get("/api/health", (_req, res) => {
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
     database: mongoose.connection.readyState === 1 ? "connected" : "disconnected",
+    ...(lastDbError ? { database_error: lastDbError } : {}),
   });
 });
+
+function dbUnavailableMessage() {
+  if (!MONGODB_URI) return "MONGODB_URI is not set on the server.";
+  if (lastDbError) return `Database connection failed. ${lastDbError}`;
+  return "Database is not connected yet. Wait a few seconds and try again.";
+}
 
 // Answer immediately when Mongo is still connecting. Otherwise OTP requests
 // sit in Mongoose's buffer until the browser shows "Failed to fetch".
 app.use((req, res, next) => {
-  if (!MONGODB_URI) {
-    return res.status(500).json({
-      error: "MONGODB_URI is not set on the server.",
-    });
-  }
-  if (mongoose.connection.readyState !== 1) {
-    return res.status(503).json({
-      error: "Database is not connected yet. Wait a few seconds and try again.",
-    });
-  }
-  next();
+  if (mongoose.connection.readyState === 1) return next();
+  const status = !MONGODB_URI || lastDbError ? 500 : 503;
+  return res.status(status).json({ error: dbUnavailableMessage() });
 });
 
 // ── Mount routes ────────────────────────────────────────────
@@ -124,16 +141,32 @@ app.listen(PORT, "0.0.0.0", () => {
   logRoutes();
 });
 
+function publicDbError(message) {
+  return String(message || "Unknown database error").replace(
+    /mongodb(?:\+srv)?:\/\/\S+/gi,
+    "mongodb://***",
+  );
+}
+
 async function connectMongo() {
   if (!MONGODB_URI) return;
   try {
-    await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
+    if (mongoose.connection.readyState !== 0) {
+      await mongoose.disconnect().catch(() => {});
+    }
+    // family: 4 — Render often cannot reach Atlas over IPv6.
+    await mongoose.connect(MONGODB_URI, {
+      serverSelectionTimeoutMS: 10000,
+      family: 4,
+    });
+    lastDbError = null;
     console.log("✅  Connected to MongoDB Atlas");
     console.log(
       `📧 Brevo (OTP mail): ${hasBrevoCredentials() ? "API key detected" : "⚠ MISSING — set BREVO_API_KEY on Render & redeploy"}`,
     );
   } catch (err) {
-    console.error("❌  MongoDB connection error:", err.message);
+    lastDbError = publicDbError(err.message);
+    console.error("❌  MongoDB connection error:", lastDbError);
     setTimeout(connectMongo, 5000);
   }
 }
