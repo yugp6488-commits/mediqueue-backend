@@ -19,8 +19,7 @@ const PORT = process.env.PORT || 5001;
 const MONGODB_URI = process.env.MONGODB_URI;
 
 if (!MONGODB_URI) {
-  console.error("❌  MONGODB_URI is not defined in .env");
-  process.exit(1);
+  console.error("❌  MONGODB_URI is not defined in the environment");
 }
 
 // ── Express App ─────────────────────────────────────────────
@@ -67,7 +66,24 @@ app.get("/api/health", (_req, res) => {
     status: "ok",
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
+    database: mongoose.connection.readyState === 1 ? "connected" : "disconnected",
   });
+});
+
+// Answer immediately when Mongo is still connecting. Otherwise OTP requests
+// sit in Mongoose's buffer until the browser shows "Failed to fetch".
+app.use((req, res, next) => {
+  if (!MONGODB_URI) {
+    return res.status(500).json({
+      error: "MONGODB_URI is not set on the server.",
+    });
+  }
+  if (mongoose.connection.readyState !== 1) {
+    return res.status(503).json({
+      error: "Database is not connected yet. Wait a few seconds and try again.",
+    });
+  }
+  next();
 });
 
 // ── Mount routes ────────────────────────────────────────────
@@ -77,39 +93,53 @@ app.use("/api", aiRoutes);
 app.use("/api", uploadRoutes);
 
 // ── MongoDB Connection & Server Start ──────────────────────
-async function start() {
+function logRoutes() {
+  console.log("📋  Routes:");
+  console.log("   GET  /api/health");
+  console.log("   POST /api/auth/send-otp");
+  console.log("   POST /api/auth/verify-otp");
+  console.log("   GET  /api/hospital/departments");
+  console.log("   POST /api/hospital/patients");
+  console.log("   GET  /api/hospital/patients/:id");
+  console.log("   PATCH /api/hospital/patients/:id");
+  console.log("   GET  /api/hospital/patients/:id/queue");
+  console.log("   GET  /api/hospital/doctor-dashboard");
+  console.log("   PATCH /api/hospital/doctors/:id");
+  console.log("   GET  /api/hospital/visit-history");
+  console.log("   POST /api/hospital/visit-history");
+  console.log("   GET  /api/hospital/patient-history");
+  console.log("   GET  /api/hospital/admin/daily-records");
+  console.log("   GET  /api/hospital/admin/doctor-availability");
+  console.log("   GET  /api/hospital/admin/db-logs");
+  console.log("   POST /api/triage-analysis");
+  console.log("   POST /api/analyze-report");
+  console.log("   POST /api/upload");
+}
+
+// Bind 0.0.0.0 before Mongo connects. Render routes to IPv4; waiting on
+// Atlas (or binding IPv6 only) leaves the proxy with no response, and the
+// browser reports that as "Failed to fetch".
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`🚀  Server running on http://0.0.0.0:${PORT}`);
+  logRoutes();
+});
+
+async function connectMongo() {
+  if (!MONGODB_URI) return;
   try {
-    await mongoose.connect(MONGODB_URI);
+    await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
     console.log("✅  Connected to MongoDB Atlas");
     console.log(
       `📧 Brevo (OTP mail): ${hasBrevoCredentials() ? "API key detected" : "⚠ MISSING — set BREVO_API_KEY on Render & redeploy"}`,
     );
-
-    app.listen(PORT, () => {
-      console.log(`🚀  Server running on http://localhost:${PORT}`);
-      console.log("📋  Routes:");
-      console.log("   GET  /api/health");
-      console.log("   GET  /api/hospital/departments");
-      console.log("   POST /api/hospital/patients");
-      console.log("   GET  /api/hospital/patients/:id");
-      console.log("   PATCH /api/hospital/patients/:id");
-      console.log("   GET  /api/hospital/patients/:id/queue");
-      console.log("   GET  /api/hospital/doctor-dashboard");
-      console.log("   PATCH /api/hospital/doctors/:id");
-      console.log("   GET  /api/hospital/visit-history");
-      console.log("   POST /api/hospital/visit-history");
-      console.log("   GET  /api/hospital/patient-history");
-      console.log("   GET  /api/hospital/admin/daily-records");
-      console.log("   GET  /api/hospital/admin/doctor-availability");
-      console.log("   GET  /api/hospital/admin/db-logs");
-      console.log("   POST /api/triage-analysis");
-      console.log("   POST /api/analyze-report");
-      console.log("   POST /api/upload");
-    });
   } catch (err) {
     console.error("❌  MongoDB connection error:", err.message);
-    process.exit(1);
+    setTimeout(connectMongo, 5000);
   }
+}
+
+function start() {
+  connectMongo();
 }
 
 // Graceful shutdown
